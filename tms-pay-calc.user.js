@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TMS AGR & Miles Pay Helper (Auto)
 // @namespace    https://github.com/davidmadaminbek-arch/davidmadaminbek-arch
-// @version      0.6.0
-// @description  Иконка калькулятора по клику + авторасчёт AGR*%, CPM, X PCT minus Y CPM и красный флаг расхождения
+// @version      0.7.0
+// @description  Иконка калькулятора по клику + авторасчёт AGR*%, CPM, X PCT minus Y CPM (с Total Miles) и красный флаг расхождения
 // @match        https://ng01.ditat.net/itfllc
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/davidmadaminbek-arch/davidmadaminbek-arch/main/tms-pay-calc.user.js
@@ -28,6 +28,10 @@
     if (!m) return null;
     const val = parseFloat(m[1].replace(/,/g, ''));
     return Number.isFinite(val) ? val : null;
+  }
+
+  function round2(n) {
+    return Math.round((n + Number.EPSILON) * 100) / 100;
   }
 
   function fmtMoney(num) {
@@ -67,7 +71,6 @@
         if (
           tmsPay === null &&
           /^Pay$/i.test(label) &&
-          !/Payee/i.test(label) &&
           /^\$?\s*-?[\d,]+(?:\.\d+)?$/.test(next)
         ) {
           tmsPay = parseMoney(next);
@@ -80,11 +83,11 @@
     return { agr, tmsPay };
   }
 
-  // 2. Точный сбор Empty / Loaded / Total миль по строкам трипов без дублей
+  // 2. Сбор Empty / Loaded / Total миль по строкам трипов без дублей
   function readMilesFromTrips() {
     let emptySum = 0;
     let loadedSum = 0;
-    let explicitTotalSum = 0;
+    let totalSum = 0;
 
     const candidates = Array.from(document.querySelectorAll('td, div, span, tr'));
     const extracted = [];
@@ -154,63 +157,71 @@
           u.loadedVal === item.loadedVal &&
           u.totalVal === item.totalVal
       );
-      if (!exists) {
-        uniqueTrips.push(item);
-      }
+      if (!exists) uniqueTrips.push(item);
     }
 
     for (const trip of uniqueTrips) {
       if (trip.emptyVal !== null) emptySum += trip.emptyVal;
       if (trip.loadedVal !== null) loadedSum += trip.loadedVal;
 
-      if (trip.emptyVal !== null || trip.loadedVal !== null) {
-        explicitTotalSum += (trip.emptyVal || 0) + (trip.loadedVal || 0);
-      } else if (trip.totalVal !== null) {
-        explicitTotalSum += trip.totalVal;
+      // Total Miles трипа: явный Total приоритетнее, иначе Empty + Loaded
+      if (trip.totalVal !== null) {
+        totalSum += trip.totalVal;
+      } else {
+        totalSum += (trip.emptyVal || 0) + (trip.loadedVal || 0);
       }
     }
 
     return {
       emptyMiles: emptySum,
       loadedMiles: loadedSum,
-      totalMiles: explicitTotalSum,
+      totalMiles: totalSum,
       tripsCount: uniqueTrips.length
     };
   }
 
-  // 3. Чтение Pay Plan из Payee: pct, minus X CPM, standalone CPM
-  function readPayeePlan() {
-    let pct = null;
-    let minusCpm = null;
-    let standaloneCpm = null;
+  // 3. Pay Plan из Payee: "90 PCT minus 24 CPM", "82pct", "75CPM"
+  const RE_COMBO = /(\d+(?:\.\d+)?)\s*(?:PCT|%)\s*(?:minus|-|−)\s*(\d+(?:\.\d+)?)\s*CPM/i;
+  const RE_PCT = /(\d+(?:\.\d+)?)\s*(?:PCT\b|%)/i;
+  const RE_CPM = /(\d+(?:\.\d+)?)\s*CPM\b/i;
 
-    const nodes = Array.from(document.querySelectorAll('td, div, span, p'));
+  function readPayeePlan() {
+    const nodes = Array.from(document.querySelectorAll('td, div, span, p, input'));
+    const texts = [];
     for (const el of nodes) {
       if (el.closest('#tm-tms-calc-root')) continue;
-      const txt = (el.innerText || '').trim();
+      const raw = el.tagName === 'INPUT' ? el.value : el.innerText;
+      const txt = (raw || '').replace(/\s+/g, ' ').trim();
       if (!txt || txt.length > 200) continue;
+      texts.push(txt);
+    }
 
-      if (pct === null) {
-        const mPct = txt.match(/\b(\d+(?:\.\d+)?)\s*(?:PCT|%)\b/i);
-        if (mPct) pct = parseFloat(mPct[1]);
-      }
-
-      if (minusCpm === null) {
-        const mMinus = txt.match(/\b(?:minus|-)\s*(\d+(?:\.\d+)?)\s*CPM\b/i);
-        if (mMinus) minusCpm = parseFloat(mMinus[1]) / 100;
-      }
-
-      if (standaloneCpm === null) {
-        const mCpm = txt.match(/\b(\d+(?:\.\d+)?)\s*CPM\b/i);
-        if (mCpm) standaloneCpm = parseFloat(mCpm[1]) / 100;
+    // Приоритет 1: комбинированный план (X PCT minus Y CPM)
+    for (const txt of texts) {
+      const m = txt.match(RE_COMBO);
+      if (m) {
+        return {
+          pct: parseFloat(m[1]),
+          minusCpm: parseFloat(m[2]) / 100,
+          cpm: parseFloat(m[2]) / 100
+        };
       }
     }
 
-    return {
-      pct,
-      minusCpm,
-      cpm: minusCpm !== null ? minusCpm : standaloneCpm
-    };
+    // Приоритет 2: только процент
+    for (const txt of texts) {
+      if (RE_CPM.test(txt)) continue;
+      const m = txt.match(RE_PCT);
+      if (m) return { pct: parseFloat(m[1]), minusCpm: null, cpm: null };
+    }
+
+    // Приоритет 3: только CPM
+    for (const txt of texts) {
+      const m = txt.match(RE_CPM);
+      if (m) return { pct: null, minusCpm: null, cpm: parseFloat(m[1]) / 100 };
+    }
+
+    return { pct: null, minusCpm: null, cpm: null };
   }
 
   function ensureWidget() {
@@ -307,6 +318,7 @@
   let lastSignature = '';
 
   function updateAutoCalc() {
+    if (!document.body) return;
     const root = ensureWidget();
     const bodyEl = root.querySelector('#tm-auto-body');
     const badgeEl = root.querySelector('#tm-status-badge');
@@ -322,35 +334,33 @@
     let calcPay = null;
     let formulaText = 'Недостаточно данных';
 
-    if (agr !== null && pct !== null && minusCpm !== null) {
-      const part1 = agr * (pct / 100);
-      const part2 = totalMiles * minusCpm;
-      calcPay = part1 - part2;
-      formulaText = `${fmtMoney(part1)} − ${fmtMoney(part2)} (${pct}% − ${(minusCpm * 100).toFixed(0)} CPM)`;
+    if (pct !== null && minusCpm !== null) {
+      // X PCT minus Y CPM: AGR*pct% − TotalMiles*(Y/100)
+      if (agr !== null && totalMiles > 0) {
+        const part1 = round2(agr * (pct / 100));
+        const part2 = round2(totalMiles * minusCpm);
+        calcPay = round2(part1 - part2);
+        formulaText = `${fmtMoney(agr)} × ${pct}% = ${fmtMoney(part1)}; ${fmtMiles(totalMiles)} mi × $${minusCpm.toFixed(2)} = ${fmtMoney(part2)}`;
+      } else if (agr === null) {
+        formulaText = `${pct}% − ${(minusCpm * 100).toFixed(0)} CPM: нет AGR`;
+      } else {
+        formulaText = `${pct}% − ${(minusCpm * 100).toFixed(0)} CPM: нет Total Miles`;
+      }
     } else if (agr !== null && pct !== null) {
-      calcPay = agr * (pct / 100);
+      calcPay = round2(agr * (pct / 100));
       formulaText = `AGR × ${pct}%`;
     } else if (totalMiles > 0 && cpm !== null) {
-      calcPay = totalMiles * cpm;
+      calcPay = round2(totalMiles * cpm);
       formulaText = `${fmtMiles(totalMiles)} mi × $${cpm.toFixed(2)}`;
     }
 
-    const diff = calcPay !== null && tmsPay !== null ? calcPay - tmsPay : null;
+    const diff = calcPay !== null && tmsPay !== null ? round2(calcPay - tmsPay) : null;
     const hasMismatch = diff !== null && Math.abs(diff) > 0.01;
     const isMatched = diff !== null && Math.abs(diff) <= 0.01;
 
     const sig = JSON.stringify({
-      agr,
-      tmsPay,
-      emptyMiles,
-      loadedMiles,
-      totalMiles,
-      tripsCount,
-      pct,
-      minusCpm,
-      cpm,
-      calcPay,
-      hasMismatch
+      agr, tmsPay, emptyMiles, loadedMiles, totalMiles, tripsCount,
+      pct, minusCpm, cpm, calcPay, hasMismatch
     });
     if (sig === lastSignature) return;
     lastSignature = sig;
@@ -436,7 +446,11 @@
     timer = setTimeout(updateAutoCalc, 250);
   }
 
-  const observer = new MutationObserver(() => scheduleUpdate());
+  const observer = new MutationObserver((muts) => {
+    // игнорируем изменения внутри самого виджета, чтобы не зациклиться
+    if (muts.every((m) => m.target.closest && m.target.closest('#tm-tms-calc-root'))) return;
+    scheduleUpdate();
+  });
   observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   setInterval(updateAutoCalc, 1500);
   updateAutoCalc();
