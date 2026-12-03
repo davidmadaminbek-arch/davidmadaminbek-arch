@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TMS AGR & Miles Pay Helper (Auto)
 // @namespace    https://github.com/davidmadaminbek-arch/davidmadaminbek-arch
-// @version      0.2.0
-// @description  Авточтение AGR, Payee (pct/CPM) и миль (Empty/Loaded) с авторасчётом без кнопок
+// @version      0.3.0
+// @description  Авторасчёт Pay по AGR/% или милям, точный сбор Miles и красный флаг при несовпадении с Pay
 // @match        https://ng01.ditat.net/itfllc
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/davidmadaminbek-arch/davidmadaminbek-arch/main/tms-pay-calc.user.js
@@ -12,11 +12,19 @@
 (function () {
   'use strict';
 
-  function parseNum(text) {
-    if (!text) return null;
-    const cleaned = String(text).replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);
-    if (!cleaned) return null;
-    const val = parseFloat(cleaned[0]);
+  function parseNumberToken(str) {
+    if (!str) return null;
+    const m = String(str).trim().match(/^-?\d[\d,]*(?:\.\d+)?$/);
+    if (!m) return null;
+    const val = parseFloat(m[0].replace(/,/g, ''));
+    return Number.isFinite(val) ? val : null;
+  }
+
+  function parseMoney(str) {
+    if (!str) return null;
+    const m = String(str).match(/\$?\s*(-?\d[\d,]*(?:\.\d+)?)/);
+    if (!m) return null;
+    const val = parseFloat(m[1].replace(/,/g, ''));
     return Number.isFinite(val) ? val : null;
   }
 
@@ -26,127 +34,128 @@
   }
 
   function formatMiles(num) {
-    if (!Number.isFinite(num)) return '0';
-    return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.?0+$/, '');
+    if (num === null || !Number.isFinite(num)) return '0';
+    return Number.isInteger(num) ? String(num) : num.toFixed(1).replace(/\.0$/, '');
   }
 
-  // 1. Авточтение AGR и текущего Pay из блока Totals
+  // 1. Точное чтение AGR и Pay из блока Totals
   function readTotals() {
     let agr = null;
     let tmsPay = null;
 
-    const candidates = Array.from(document.querySelectorAll('tr, div, li, p, span, td, th'));
+    const rows = Array.from(document.querySelectorAll('tr, .x-grid-row, div, li'));
+    for (const row of rows) {
+      if (row.closest('#tm-tms-calc-panel')) continue;
+      const lines = (row.innerText || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-    for (const el of candidates) {
-      if (el.closest('#tm-tms-calc-panel')) continue;
-      const directText = (el.innerText || '').trim();
-      if (!directText || directText.length > 120) continue;
+      if (lines.length < 2 || lines.length > 8) continue;
 
-      if (agr === null && /\bAGR\b/i.test(directText) && /\$[\d,]+(?:\.\d+)?/.test(directText)) {
-        const m = directText.match(/\bAGR\b[\s:$-]*([\d,]+(?:\.\d+)?)/i);
-        if (m) agr = parseNum(m[1]);
-      }
+      for (let i = 0; i < lines.length - 1; i++) {
+        const label = lines[i];
+        const next = lines[i + 1];
 
-      if (tmsPay === null && /\bPay\b/i.test(directText) && !/\bPercent pay\b/i.test(directText) && /\$[\d,]+(?:\.\d+)?/.test(directText)) {
-        const m = directText.match(/\bPay\b[\s:$-]*([\d,]+(?:\.\d+)?)/i);
-        if (m) tmsPay = parseNum(m[1]);
-      }
-    }
-
-    // Резервный поиск по соседним ячейкам/элементам (если label и значение в разных узлах)
-    if (agr === null || tmsPay === null) {
-      const leafEls = Array.from(document.querySelectorAll('span, div, td, th, label, strong'));
-      for (const el of leafEls) {
-        if (el.closest('#tm-tms-calc-panel')) continue;
-        const txt = (el.innerText || '').trim();
-        if (agr === null && /^AGR$/i.test(txt)) {
-          const parentTxt = (el.parentElement?.innerText || '').replace(/\bAGR\b/i, '');
-          const n = parseNum(parentTxt);
-          if (n !== null) agr = n;
+        if (agr === null && /^AGR$/i.test(label) && /^\$?\s*[\d,]+(?:\.\d+)?$/.test(next)) {
+          agr = parseMoney(next);
         }
-        if (tmsPay === null && /^Pay$/i.test(txt)) {
-          const parentTxt = (el.parentElement?.innerText || '').replace(/\bPay\b/i, '');
-          const n = parseNum(parentTxt);
-          if (n !== null) tmsPay = n;
+
+        if (
+          tmsPay === null &&
+          /^Pay$/i.test(label) &&
+          !/Payee/i.test(label) &&
+          /^\$?\s*[\d,]+(?:\.\d+)?$/.test(next)
+        ) {
+          tmsPay = parseMoney(next);
         }
       }
+
+      if (agr !== null && tmsPay !== null) break;
     }
 
     return { agr, tmsPay };
   }
 
-  // 2. Автосбор Empty и Loaded миль из таблицы Trips
+  // 2. Точный сбор Empty / Loaded / Total миль только из строк/ячеек с меткой Empty/Loaded/Total
   function readMilesFromTrips() {
     let emptySum = 0;
     let loadedSum = 0;
+    let totalColumnSum = 0;
+    const countedKeys = new Set();
 
-    // Ищем строки/блоки, где рядом встречаются Empty / Loaded и числа
-    const rows = Array.from(document.querySelectorAll('tr, [role="row"], .trip-row, div'));
-    const seenTexts = new Set();
+    // Ищем компактные элементы/ячейки, где есть слово Empty, Loaded или Total и рядом число миль
+    const nodes = Array.from(document.querySelectorAll('td, div, span, tr'));
 
-    for (const row of rows) {
-      if (row.closest('#tm-tms-calc-panel')) continue;
-      const text = (row.innerText || '').trim();
-      if (!text || text.length > 500 || seenTexts.has(text)) continue;
+    for (const el of nodes) {
+      if (el.closest('#tm-tms-calc-panel')) continue;
+      if (el.children.length > 8) continue;
 
-      const hasEmpty = /\bEmpty\b/i.test(text);
-      const hasLoaded = /\bLoaded\b/i.test(text);
-      if (!hasEmpty && !hasLoaded) continue;
+      const lines = (el.innerText || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-      // Чтобы не считать один и тот же текст повторно на вложенных div
-      const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
-      const isCompactBlock = lines.length <= 12;
-      if (!isCompactBlock) continue;
+      if (lines.length < 2 || lines.length > 10) continue;
 
-      for (let i = 0; i < lines.length; i++) {
-        if (/^Empty$/i.test(lines[i])) {
-          const nextNum = parseNum(lines[i + 1]) ?? parseNum(lines[i - 1]);
-          if (nextNum !== null && nextNum > 0 && nextNum < 100000) {
-            emptySum += nextNum;
-            seenTexts.add(text);
-          }
-        }
-        if (/^Loaded$/i.test(lines[i])) {
-          const nextNum = parseNum(lines[i + 1]) ?? parseNum(lines[i - 1]);
-          if (nextNum !== null && nextNum > 0 && nextNum < 100000) {
-            loadedSum += nextNum;
-            seenTexts.add(text);
-          }
+      // Проверяем, относится ли блок к колонке/блоку миль (не должно быть знака $)
+      const joined = lines.join(' ');
+      if (/\$/.test(joined)) continue;
+      if (!/\b(Empty|Loaded|Total)\b/i.test(joined)) continue;
+
+      for (let i = 0; i < lines.length - 1; i++) {
+        const key = lines[i];
+        const val = parseNumberToken(lines[i + 1]);
+        if (val === null || val < 0 || val > 20000) continue;
+
+        // Уникальный ключ по координатам + типу миль, чтобы не считать один элемент дважды
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        const coordKey = `${key.toLowerCase()}_${Math.round(rect.top / 10)}_${Math.round(rect.left / 10)}_${val}`;
+        if (countedKeys.has(coordKey)) continue;
+
+        if (/^Empty$/i.test(key)) {
+          countedKeys.add(coordKey);
+          emptySum += val;
+        } else if (/^Loaded$/i.test(key)) {
+          countedKeys.add(coordKey);
+          loadedSum += val;
+        } else if (/^Total$/i.test(key) && /\b(Empty|Loaded)\b/i.test(joined)) {
+          countedKeys.add(coordKey);
+          totalColumnSum += val;
         }
       }
     }
 
+    const combinedEmptyLoaded = emptySum + loadedSum;
+    const totalMiles = combinedEmptyLoaded > 0 ? combinedEmptyLoaded : totalColumnSum;
+
     return {
       emptyMiles: emptySum,
       loadedMiles: loadedSum,
-      totalMiles: emptySum + loadedSum
+      totalMiles
     };
   }
 
-  // 3. Автоопределение процента (pct) или ставки CPM из Payee
+  // 3. Определение плана оплаты (pct или CPM) из Payee
   function readPayeePlan() {
     let pct = null;
     let cpm = null;
 
-    const els = Array.from(document.querySelectorAll('td, div, span, p, tr'));
-    for (const el of els) {
+    const nodes = Array.from(document.querySelectorAll('td, div, span, p'));
+    for (const el of nodes) {
       if (el.closest('#tm-tms-calc-panel')) continue;
       const txt = (el.innerText || '').trim();
-      if (!txt || txt.length > 200) continue;
+      if (!txt || txt.length > 160) continue;
 
       if (pct === null) {
-        const pctMatch = txt.match(/\b(\d+(?:\.\d+)?)\s*(?:pct|%)\b/i);
-        if (pctMatch) {
-          pct = parseFloat(pctMatch[1]);
-        }
+        const mPct = txt.match(/\b(\d+(?:\.\d+)?)\s*(?:pct|%)\b/i);
+        if (mPct) pct = parseFloat(mPct[1]);
       }
 
       if (cpm === null) {
-        const cpmMatch = txt.match(/\b(\d+(?:\.\d+)?)\s*CPM\b/i);
-        if (cpmMatch) {
-          // Например 75CPM -> $0.75 за милю
-          cpm = parseFloat(cpmMatch[1]) / 100;
-        }
+        const mCpm = txt.match(/\b(\d+(?:\.\d+)?)\s*CPM\b/i);
+        if (mCpm) cpm = parseFloat(mCpm[1]) / 100;
       }
 
       if (pct !== null && cpm !== null) break;
@@ -166,7 +175,7 @@
       'right: 14px',
       'bottom: 14px',
       'z-index: 999999',
-      'width: 280px',
+      'width: 275px',
       'background: #141820',
       'color: #f3f4f6',
       'border: 1px solid #2d3548',
@@ -174,64 +183,98 @@
       'padding: 10px 12px',
       'font-family: system-ui, sans-serif',
       'font-size: 12px',
-      'line-height: 1.4',
-      'box-shadow: 0 8px 24px rgba(0,0,0,0.4)'
+      'line-height: 1.45',
+      'box-shadow: 0 8px 24px rgba(0,0,0,0.45)',
+      'transition: border-color 0.2s ease, box-shadow 0.2s ease'
     ].join(';');
 
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <strong>TMS Auto Pay Monitor</strong>
-        <span style="font-size:10px;color:#9ca3af;">AUTO</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span id="tm-status-flag" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#6b7280;"></span>
+          <strong>TMS Auto Pay</strong>
+        </div>
+        <span id="tm-flag-badge" style="font-size:10px;font-weight:700;padding:2px 6px;border-radius:5px;background:#262d3d;color:#d1d5db;">AUTO</span>
       </div>
-      <div id="tm-auto-content">Загрузка данных...</div>
+      <div id="tm-auto-content">Загрузка...</div>
     `;
 
     document.body.appendChild(panel);
     return panel;
   }
 
-  let lastSignature = '';
+  let lastSig = '';
 
   function updateAutoCalc() {
     const panel = ensurePanel();
     const contentEl = panel.querySelector('#tm-auto-content');
-    if (!contentEl) return;
+    const dotEl = panel.querySelector('#tm-status-flag');
+    const badgeEl = panel.querySelector('#tm-flag-badge');
+    if (!contentEl || !dotEl || !badgeEl) return;
 
     const { agr, tmsPay } = readTotals();
     const { emptyMiles, loadedMiles, totalMiles } = readMilesFromTrips();
     const { pct, cpm } = readPayeePlan();
 
     let calcPay = null;
-    let modeLabel = 'Не определён';
+    let planLabel = '—';
 
     if (agr !== null && pct !== null) {
       calcPay = agr * (pct / 100);
-      modeLabel = `AGR × ${pct}%`;
+      planLabel = `${pct}% (AGR × ${pct}%)`;
     } else if (totalMiles > 0 && cpm !== null) {
       calcPay = totalMiles * cpm;
-      modeLabel = `Miles × $${cpm.toFixed(2)}`;
+      planLabel = `${(cpm * 100).toFixed(0)} CPM (Miles × $${cpm.toFixed(2)})`;
     }
 
-    const diff = calcPay !== null && tmsPay !== null ? calcPay - tmsPay : null;
-    const signature = JSON.stringify({ agr, tmsPay, emptyMiles, loadedMiles, pct, cpm, calcPay });
-    if (signature === lastSignature) return;
-    lastSignature = signature;
+    const hasMismatch =
+      calcPay !== null && tmsPay !== null && Math.abs(calcPay - tmsPay) > 0.01;
+    const isMatched =
+      calcPay !== null && tmsPay !== null && Math.abs(calcPay - tmsPay) <= 0.01;
 
-    const diffColor =
-      diff === null ? '#9ca3af' : Math.abs(diff) < 0.02 ? '#34d399' : '#f87171';
+    const diff = calcPay !== null && tmsPay !== null ? calcPay - tmsPay : null;
+    const sig = JSON.stringify({ agr, tmsPay, emptyMiles, loadedMiles, totalMiles, pct, cpm, calcPay, hasMismatch });
+    if (sig === lastSig) return;
+    lastSig = sig;
+
+    if (hasMismatch) {
+      panel.style.borderColor = '#ef4444';
+      panel.style.boxShadow = '0 0 0 1px rgba(239,68,68,0.6), 0 8px 24px rgba(127,29,29,0.55)';
+      dotEl.style.background = '#ef4444';
+      badgeEl.style.background = '#dc2626';
+      badgeEl.style.color = '#ffffff';
+      badgeEl.textContent = 'НЕ СОВПАДАЕТ';
+    } else if (isMatched) {
+      panel.style.borderColor = '#10b981';
+      panel.style.boxShadow = '0 8px 24px rgba(0,0,0,0.45)';
+      dotEl.style.background = '#10b981';
+      badgeEl.style.background = '#065f46';
+      badgeEl.style.color = '#a7f3d0';
+      badgeEl.textContent = 'OK';
+    } else {
+      panel.style.borderColor = '#2d3548';
+      panel.style.boxShadow = '0 8px 24px rgba(0,0,0,0.45)';
+      dotEl.style.background = '#6b7280';
+      badgeEl.style.background = '#262d3d';
+      badgeEl.style.color = '#d1d5db';
+      badgeEl.textContent = 'AUTO';
+    }
+
+    const diffText =
+      diff === null ? '—' : `${diff >= 0 ? '+' : '-'}${formatMoney(Math.abs(diff))}`;
 
     contentEl.innerHTML = `
       <div style="margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid #262d3d;">
-        <div>AGR: <b>${formatMoney(agr)}</b> | TMS Pay: <b>${formatMoney(tmsPay)}</b></div>
-        <div>План: <b>${pct !== null ? pct + '%' : cpm !== null ? (cpm * 100) + ' CPM' : '—'}</b> (${modeLabel})</div>
+        <div>AGR: <b>${formatMoney(agr)}</b> | Pay: <b>${formatMoney(tmsPay)}</b></div>
+        <div>План: <b>${planLabel}</b></div>
       </div>
       <div style="margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid #262d3d;">
         <div>Empty: <b>${formatMiles(emptyMiles)}</b> | Loaded: <b>${formatMiles(loadedMiles)}</b></div>
         <div>Total Miles: <b>${formatMiles(totalMiles)}</b></div>
       </div>
-      <div>
+      <div style="${hasMismatch ? 'background:rgba(239,68,68,0.16);border:1px solid rgba(239,68,68,0.5);border-radius:6px;padding:6px;' : ''}">
         <div>Расчёт: <b style="color:#60a5fa;">${formatMoney(calcPay)}</b></div>
-        <div>Разница с TMS: <b style="color:${diffColor};">${diff === null ? '—' : (diff >= 0 ? '+' : '-') + formatMoney(Math.abs(diff))}</b></div>
+        <div>Разница: <b style="color:${hasMismatch ? '#f87171' : isMatched ? '#34d399' : '#9ca3af'};">${diffText}</b></div>
       </div>
     `;
   }
