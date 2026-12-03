@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMS AGR & Miles Pay Helper (Auto)
 // @namespace    https://github.com/davidmadaminbek-arch/davidmadaminbek-arch
-// @version      0.7.0
+// @version      0.8.0
 // @description  Иконка калькулятора по клику + авторасчёт AGR*%, CPM, X PCT minus Y CPM (с Total Miles) и красный флаг расхождения
 // @match        https://ng01.ditat.net/itfllc
 // @grant        none
@@ -83,14 +83,62 @@
     return { agr, tmsPay };
   }
 
-  // 2. Сбор Empty / Loaded / Total миль по строкам трипов без дублей
+  // 2. Сбор Empty / Loaded / Total миль по строкам трипов (колонка Miles)
+  const MILE_LABEL = /^(Empty|Loaded|Total)$/i;
+
+  // Понимает 3 раскладки ячейки Miles:
+  //  A) "Empty" / "100" / "Loaded" / "804.4" ...  (подпись и число рядом)
+  //  B) "Empty" / "Loaded" / "Total" / "100" / "804.4" / "904.4"  (подписи отдельно от чисел)
+  //  C) "Empty 100" в одной строке
+  function parseMileCell(lines) {
+    const res = { emptyVal: null, loadedVal: null, totalVal: null };
+    const set = (key, num) => {
+      if (num === null || num < 0 || num > 50000) return;
+      const k = String(key).toLowerCase();
+      if (k === 'empty') res.emptyVal = num;
+      else if (k === 'loaded') res.loadedVal = num;
+      else if (k === 'total') res.totalVal = num;
+    };
+
+    const labelIdx = [];
+    const numIdx = [];
+    lines.forEach((l, i) => {
+      if (MILE_LABEL.test(l)) labelIdx.push(i);
+      else if (parseStrictNumber(l) !== null) numIdx.push(i);
+    });
+
+    // B: все подписи идут до всех чисел
+    if (
+      labelIdx.length >= 2 &&
+      labelIdx.length === numIdx.length &&
+      labelIdx[labelIdx.length - 1] < numIdx[0]
+    ) {
+      labelIdx.forEach((li, k) => set(lines[li], parseStrictNumber(lines[numIdx[k]])));
+      return res;
+    }
+
+    // A и C
+    for (let i = 0; i < lines.length; i++) {
+      const one = lines[i].match(/^(Empty|Loaded|Total)\s*[:\s]\s*(-?[\d,]+(?:\.\d+)?)$/i);
+      if (one) {
+        set(one[1], parseStrictNumber(one[2]));
+        continue;
+      }
+      if (MILE_LABEL.test(lines[i]) && i + 1 < lines.length) {
+        const n = parseStrictNumber(lines[i + 1]);
+        if (n !== null) set(lines[i], n);
+      }
+    }
+    return res;
+  }
+
   function readMilesFromTrips() {
     let emptySum = 0;
     let loadedSum = 0;
     let totalSum = 0;
 
-    const candidates = Array.from(document.querySelectorAll('td, div, span, tr'));
-    const extracted = [];
+    const candidates = Array.from(document.querySelectorAll('td, div, span, tr, li'));
+    const found = [];
 
     for (const el of candidates) {
       if (el.closest('#tm-tms-calc-root')) continue;
@@ -100,55 +148,25 @@
         .map((s) => s.trim())
         .filter(Boolean);
 
-      if (lines.length < 2 || lines.length > 10) continue;
+      if (lines.length < 2 || lines.length > 8) continue;
       const joined = lines.join(' ');
       if (/\$/.test(joined)) continue;
       if (!/\b(Empty|Loaded|Total)\b/i.test(joined)) continue;
 
-      let emptyVal = null;
-      let loadedVal = null;
-      let totalVal = null;
-
-      for (let i = 0; i < lines.length - 1; i++) {
-        const key = lines[i];
-        const num = parseStrictNumber(lines[i + 1]);
-        if (num === null || num < 0 || num > 50000) continue;
-
-        if (/^Empty$/i.test(key)) emptyVal = num;
-        else if (/^Loaded$/i.test(key)) loadedVal = num;
-        else if (/^Total$/i.test(key)) totalVal = num;
-      }
-
-      if (emptyVal === null && loadedVal === null && totalVal === null) continue;
+      const parsed = parseMileCell(lines);
+      if (parsed.emptyVal === null && parsed.loadedVal === null && parsed.totalVal === null) continue;
 
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) continue;
 
-      const hasInnerMileNode = Array.from(el.querySelectorAll('*')).some((child) => {
-        if (child === el) return false;
-        const cLines = (child.innerText || '')
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const cJoined = cLines.join(' ');
-        if (/\$/.test(cJoined) || !/\b(Empty|Loaded|Total)\b/i.test(cJoined)) return false;
-        const cRect = child.getBoundingClientRect();
-        return cRect.width > 0 && cRect.height > 0;
-      });
-
-      if (!hasInnerMileNode) {
-        extracted.push({
-          top: Math.round(rect.top),
-          left: Math.round(rect.left),
-          emptyVal,
-          loadedVal,
-          totalVal
-        });
-      }
+      found.push({ el, top: Math.round(rect.top), left: Math.round(rect.left), ...parsed });
     }
 
+    // оставляем самый внешний элемент, который полностью разобрался (ячейку Miles целиком)
+    const outer = found.filter((a) => !found.some((b) => b !== a && b.el.contains(a.el)));
+
     const uniqueTrips = [];
-    for (const item of extracted) {
+    for (const item of outer) {
       const exists = uniqueTrips.some(
         (u) =>
           Math.abs(u.top - item.top) <= 10 &&
@@ -173,9 +191,9 @@
     }
 
     return {
-      emptyMiles: emptySum,
-      loadedMiles: loadedSum,
-      totalMiles: totalSum,
+      emptyMiles: round2(emptySum),
+      loadedMiles: round2(loadedSum),
+      totalMiles: round2(totalSum),
       tripsCount: uniqueTrips.length
     };
   }
